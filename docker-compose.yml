@@ -1,0 +1,153 @@
+name: event-pipeline-lab
+
+# Every Laravel role runs from the same image; only the command differs.
+x-laravel: &laravel
+  image: event-pipeline-lab/laravel
+  build:
+    context: .
+    dockerfile: docker/php/Dockerfile
+    target: fpm
+  env_file: .env # APP_KEY and the Reverb app id/key/secret (made by ./bin/setup)
+  environment: &laravel-env
+    APP_NAME: Event pipeline lab
+    APP_ENV: production
+    APP_DEBUG: "false"
+    APP_URL: http://localhost:8080
+    LOG_CHANNEL: stderr
+    LOG_LEVEL: warning
+    SESSION_DRIVER: file
+    CACHE_STORE: redis
+    QUEUE_CONNECTION: redis
+    QUEUE_FAILED_DRIVER: "null"
+    REDIS_CLIENT: phpredis
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    # No key prefix: the Go service must see the exact same key and channel names.
+    REDIS_PREFIX: ""
+    # queue:work blocks on Redis for up to 2s instead of polling.
+    REDIS_QUEUE_BLOCK_FOR: "2"
+    BROADCAST_CONNECTION: reverb
+    REVERB_HOST: reverb # where Laravel sends broadcasts (inside Docker)
+    REVERB_PORT: "8080"
+    REVERB_SCHEME: http
+    REVERB_PUBLIC_PORT: "8081" # where the browser opens its WebSocket
+    REVERB_MAX_REQUEST_SIZE: "500000"
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:8-alpine
+    # AOF on: streams and queued jobs survive a Redis restart. Pub/Sub never does.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+
+  # The default HTTP server (localhost:8080): Laravel Octane on Swoole. Validates, publishes,
+  # returns 202. Laravel boots once per worker and stays in memory (~23 MiB per worker).
+  # 16 workers, matching PHP-FPM's 16 children, so the comparison is like for like.
+  # Try fewer: OCTANE_WORKERS=4 docker compose up -d octane
+  octane:
+    <<: *laravel
+    image: event-pipeline-lab/laravel-octane
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      target: octane
+    environment:
+      <<: *laravel-env
+      HTTP_EDGE: octane # recorded on every run this server accepts
+    command: ["php", "artisan", "octane:start", "--server=swoole", "--host=0.0.0.0", "--port=8000",
+              "--workers=${OCTANE_WORKERS:-16}", "--task-workers=0", "--max-requests=5000"]
+
+  # The comparison HTTP server (localhost:8082): the same app on PHP-FPM, which boots
+  # Laravel on every request. 16 children (docker/php/fpm-pool.conf).
+  fpm:
+    <<: *laravel
+    environment:
+      <<: *laravel-env
+      HTTP_EDGE: fpm
+    command: ["php-fpm"]
+
+  web:
+    image: nginx:1.29-alpine
+    ports:
+      - "8080:80" # → Octane (Swoole), the default
+      - "8082:81" # → PHP-FPM, for comparison
+    volumes:
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - octane
+      - fpm
+    restart: unless-stopped
+
+  # Pipeline A consumers: one queue:work process per container, one job at a time each.
+  queue:
+    <<: *laravel
+    command: ["php", "artisan", "queue:work", "redis", "--queue=simulation", "--sleep=1", "--quiet"]
+    deploy:
+      replicas: 4
+    stop_grace_period: 15s
+
+  # The return leg: SUBSCRIBE sim:results → aggregate → push to the browser through Reverb.
+  collector:
+    <<: *laravel
+    command: ["php", "artisan", "sim:collect"]
+
+  # Laravel's WebSocket server (event loop, not FPM: holds thousands of idle sockets cheaply).
+  reverb:
+    <<: *laravel
+    command: ["php", "artisan", "reverb:start", "--host=0.0.0.0", "--port=8080"]
+    ports:
+      - "8081:8080"
+
+  # Pipelines B and C consumers. 2 replicas on purpose: Pub/Sub sends each of them every event.
+  go-worker:
+    image: event-pipeline-lab/go-worker
+    build:
+      context: ./go-worker
+      target: worker
+    environment:
+      REDIS_ADDR: redis:6379
+      WORKER_MODES: stream,pubsub
+      CONCURRENCY: "100" # goroutines per mode per replica
+      BATCH_SIZE: "50"
+      CLAIM_IDLE_MS: "5000" # un-acked for 5s = retry it
+      MAX_DELIVERIES: "3"
+    deploy:
+      replicas: 2
+    depends_on:
+      redis:
+        condition: service_healthy
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  # Terminal load generator: docker compose run --rm loadgen -pipeline go-stream -n 5000 -c 100
+  loadgen:
+    image: event-pipeline-lab/loadgen
+    build:
+      context: ./go-worker
+      target: loadgen
+    environment:
+      BASE_URL: http://web
+    profiles: ["tools"]
+    depends_on:
+      - web
+
+  # Optional GUI to browse streams, lists and pub/sub: docker compose --profile tools up -d redisinsight
+  redisinsight:
+    image: redis/redisinsight:latest
+    ports:
+      - "5540:5540"
+    profiles: ["tools"]
+
+volumes:
+  redis-data:

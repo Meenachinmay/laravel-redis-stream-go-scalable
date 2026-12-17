@@ -1,0 +1,14 @@
+.git
+**/.DS_Store
+.env
+go-worker
+laravel/.env
+laravel/vendor
+laravel/node_modules
+laravel/bootstrap/cache/*.php
+laravel/storage/logs/*.log
+laravel/storage/framework/cache/data/*
+laravel/storage/framework/sessions/*
+laravel/storage/framework/views/*
+laravel/database/database.sqlite
+laravel/tests
